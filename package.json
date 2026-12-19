@@ -1,6 +1,6 @@
 {
   "name": "@local/fast-context",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "description": "A one-call workspace brief plus a small persistent notebook of reusable project hints.",
   "repository": {
@@ -30,11 +30,13 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.3.0-rc.4",
+    "node": ">=20"
   },
   "scripts": {
     "check": "node --check index.js && node --check lib/scan.js && node --check lib/notes.js",
-    "test": "node tests/notes.test.mjs && node tests/tool.test.mjs && node tests/package.test.mjs && node tests/scan.test.mjs"
+    "test": "node --test",
+    "test:coverage": "node --test --experimental-test-coverage"
   },
   "dsh": {
     "bundle": {

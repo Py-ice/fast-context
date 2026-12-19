@@ -6,6 +6,7 @@ import {
   MAX_NOTE_TEXT,
   MAX_SOURCE_TEXT,
   addNote,
+  looksSensitive,
   normalizeRecord,
   removeNote,
 } from '../lib/notes.js'
@@ -33,6 +34,28 @@ test('collapses whitespace and validates text and source', () => {
   assert.throws(() => addNote(undefined, { text: 'x'.repeat(MAX_NOTE_TEXT + 1) }), /at most 600 characters/)
   assert.throws(() => addNote(undefined, { text: 'ok', source: 's'.repeat(MAX_SOURCE_TEXT + 1) }), /at most 240 characters/)
   assert.throws(() => addNote(undefined, { text: 'ok', source: 42 }), /source must be a string/)
+})
+
+test('rejects common credential shapes in notes without echoing them', () => {
+  const secretShapes = [
+    '-----BEGIN PRIVATE KEY-----',
+    `ghp_${'a'.repeat(28)}`,
+    `github_pat_${'b'.repeat(24)}`,
+    `sk-proj-${'c'.repeat(24)}`,
+    `AKIA${'D'.repeat(16)}`,
+    `xoxb-${'1234567890abc'}`,
+    `Bearer ${'e'.repeat(24)}`,
+  ]
+  for (const secret of secretShapes) {
+    assert.equal(looksSensitive(`use ${secret}`), true)
+    assert.throws(
+      () => addNote(undefined, { text: `use ${secret}` }, NOW),
+      error => error.name === 'NoteValidationError' && error.code === 'INVALID_NOTE'
+        && /credential or secret/.test(error.message) && !error.message.includes(secret),
+    )
+  }
+  assert.equal(looksSensitive('Run pnpm test; token labels such as sk-short are fine.'), false)
+  assert.equal(looksSensitive('See README and docs/notes.md for API details.'), false)
 })
 
 test('re-saving identical text refreshes the same note instead of duplicating it', () => {
@@ -102,4 +125,16 @@ test('normalizes malformed persisted records without mutating the input', () => 
   assert.equal(record.nextId, 4)
   assert.deepEqual(normalizeRecord(null), { nextId: 1, notes: [] })
   assert.deepEqual(normalizeRecord('garbage'), { nextId: 1, notes: [] })
+})
+
+test('keeps the newest 24 valid notes even when malformed entries sit at the tail', () => {
+  const notes = []
+  for (let index = 1; index <= 25; index += 1) notes.push({ id: `n${index}`, text: `valid ${index}` })
+  for (let index = 0; index < 5; index += 1) notes.push({ id: 'bad', text: '   ' })
+  const record = normalizeRecord({ notes })
+  assert.equal(record.notes.length, MAX_NOTES)
+  assert.equal(record.notes[0].id, 'n2')
+  assert.equal(record.notes[0].text, 'valid 2')
+  assert.equal(record.notes.at(-1).id, 'n25')
+  assert.equal(record.nextId, 26)
 })

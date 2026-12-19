@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { extractMakeTargets, renderBrief, scanWorkspace } from '../lib/scan.js'
+import { MAX_BRIEF_CHARS, extractMakeTargets, renderBrief, scanWorkspace } from '../lib/scan.js'
 
 async function fixture(files) {
   const dir = await mkdtemp(join(tmpdir(), 'fast-context-test-'))
@@ -86,10 +86,12 @@ test('summarizes a Node workspace while skipping noise and deep files', async t 
   assert.ok(!brief.files.some(file => file.startsWith('node_modules/')))
   assert.ok(!brief.files.some(file => file.startsWith('dist/')))
   assert.equal(brief.filesTruncated, false)
+  assert.deepEqual(brief.filesTruncatedBy, [])
 
   const bounded = await scanWorkspace(fx.dir, { maxFiles: 3 })
   assert.equal(bounded.files.length, 3)
   assert.equal(bounded.filesTruncated, true)
+  assert.deepEqual(bounded.filesTruncatedBy, ['maxFiles'])
   const omitted = await scanWorkspace(fx.dir, { maxFiles: 0 })
   assert.deepEqual(omitted.files, [])
   assert.equal(omitted.filesTruncated, false)
@@ -106,8 +108,8 @@ test('summarizes a Node workspace while skipping noise and deep files', async t 
   assert.match(text, /Git: none detected/)
   assert.match(text, /Project: Node\.js/)
   assert.match(text, /test: node --test/)
-  assert.match(text, /Notes \(1; agent-recorded hints, not verified, may be stale\):/)
-  assert.match(text, /\[n1\] Use pnpm test — source: package\.json \(saved 2026-12-19 08:00 UTC\)/)
+  assert.match(text, /Notes \(1; agent-recorded hints, not verified, may be stale; previews only, use recall <id> for full text\):/)
+  assert.match(text, /\[n1\] Use pnpm test — source: package\.json \(saved 2026-12-19 08:00 UTC; recall n1 for full text\)/)
 })
 
 test('reads Python metadata and gracefully handles malformed manifests', async t => {
@@ -207,4 +209,153 @@ test('includes bounded Git file details when changes exceed the display limit', 
   assert.equal(brief.git.files.length, 30)
   assert.equal(brief.git.filesOmitted, 5)
   assert.match(renderBrief(brief), /\+5 more changed files/)
+})
+
+test('reports Git for an unborn repository and honors an aborted scan signal', async t => {
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' })
+  } catch {
+    t.skip('git is not available on PATH')
+    return
+  }
+  const fx = await fixture({ 'README.md': '# Fresh repository\n' })
+  t.after(fx.cleanup)
+  git(fx.dir, 'init', '-b', 'main')
+
+  const brief = await scanWorkspace(fx.dir)
+  assert.ok(brief.git, 'an initialized repository without commits must still be reported')
+  assert.equal(brief.git.branch, 'main')
+  assert.equal(brief.git.head, null)
+  assert.equal(brief.git.detached, false)
+  assert.equal(brief.git.ahead, undefined)
+  assert.equal(brief.git.behind, undefined)
+  assert.deepEqual(brief.git.counts, { total: 1, staged: 0, unstaged: 0, untracked: 1, conflicted: 0 })
+  assert.deepEqual(brief.git.files, [{ path: 'README.md', state: 'untracked' }])
+  assert.deepEqual(brief.git.recentCommits, [])
+  assert.match(renderBrief(brief), /^Git: main$/m)
+
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(scanWorkspace(fx.dir, { signal: controller.signal }), error => error.name === 'AbortError')
+})
+
+test('reports ahead/behind counts and detached HEAD from status', async t => {
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' })
+  } catch {
+    t.skip('git is not available on PATH')
+    return
+  }
+  const fx = await fixture({ 'README.md': '# local\n' })
+  const remote = await mkdtemp(join(tmpdir(), 'fast-context-remote-'))
+  const peer = await mkdtemp(join(tmpdir(), 'fast-context-peer-'))
+  t.after(async () => {
+    await fx.cleanup()
+    await rm(remote, { recursive: true, force: true })
+    await rm(peer, { recursive: true, force: true })
+  })
+  git(remote, 'init', '--bare', '-b', 'main')
+  git(fx.dir, 'init', '-b', 'main')
+  git(fx.dir, 'config', 'user.email', 'test@example.invalid')
+  git(fx.dir, 'config', 'user.name', 'Quick Context Test')
+  git(fx.dir, 'config', 'commit.gpgsign', 'false')
+  git(fx.dir, 'add', '.')
+  git(fx.dir, 'commit', '-m', 'Local base')
+  git(fx.dir, 'remote', 'add', 'origin', remote)
+  git(fx.dir, 'push', '-u', 'origin', 'main')
+
+  await writeFile(join(fx.dir, 'local.txt'), 'local commit\n', 'utf8')
+  git(fx.dir, 'add', 'local.txt')
+  git(fx.dir, 'commit', '-m', 'Local commit')
+
+  execFileSync('git', ['clone', remote, peer], { stdio: 'ignore' })
+  git(peer, 'config', 'user.email', 'test@example.invalid')
+  git(peer, 'config', 'user.name', 'Quick Context Test')
+  git(peer, 'config', 'commit.gpgsign', 'false')
+  await writeFile(join(peer, 'remote.txt'), 'remote commit\n', 'utf8')
+  git(peer, 'add', 'remote.txt')
+  git(peer, 'commit', '-m', 'Remote commit')
+  git(peer, 'push', 'origin', 'main')
+  git(fx.dir, 'fetch', 'origin')
+
+  const aheadBehind = await scanWorkspace(fx.dir, { maxFiles: 0 })
+  assert.equal(aheadBehind.git.ahead, 1)
+  assert.equal(aheadBehind.git.behind, 1)
+  assert.match(renderBrief(aheadBehind), /Git: main @ [0-9a-f]+ \(ahead 1, behind 1\)/)
+
+  git(fx.dir, 'checkout', '--detach', 'HEAD')
+  const detached = await scanWorkspace(fx.dir, { maxFiles: 0 })
+  assert.equal(detached.git.detached, true)
+  assert.equal(detached.git.branch, null)
+  const head = git(fx.dir, 'rev-parse', '--short', 'HEAD').trim()
+  assert.equal(detached.git.head, head)
+  assert.match(renderBrief(detached), /Git: detached HEAD @ /)
+})
+
+test('keeps scanning queued directories when the directory budget is reached', async t => {
+  const fixtureFiles = {}
+  for (let index = 0; index < 125; index += 1) {
+    fixtureFiles[`d${String(index).padStart(3, '0')}/x.txt`] = 'x\n'
+  }
+  const fx = await fixture(fixtureFiles)
+  t.after(fx.cleanup)
+  const brief = await scanWorkspace(fx.dir, { maxFiles: 300 })
+  assert.equal(brief.files.length, 119)
+  assert.ok(brief.files.every(path => path.endsWith('/x.txt')))
+  assert.equal(brief.filesTruncated, true)
+  assert.deepEqual(brief.filesTruncatedBy, ['maxDirs'])
+  const text = renderBrief({ ...brief, notes: [] })
+  assert.match(text, /Files \(shallow map, depth ≤3, maxFiles 300; .*truncated: directory scan budget reached/)
+  assert.doesNotMatch(text, /Files: none/)
+})
+
+test('bounds the rendered brief with a global character budget and compact note previews', () => {
+  const large = {
+    cwd: 'C:/work/example',
+    top: Array.from({ length: 80 }, (_, index) => `entry-${index}${index % 2 ? '/' : ''}`),
+    topOmitted: 20,
+    git: {
+      root: 'C:/work/example',
+      branch: 'main',
+      detached: false,
+      head: 'abcdef1',
+      ahead: 2,
+      behind: 1,
+      counts: { total: 500, staged: 100, unstaged: 200, untracked: 197, conflicted: 3 },
+      files: Array.from({ length: 30 }, (_, index) => ({ path: `src/modified-file-${index}.js`, state: 'unstaged' })),
+      filesOmitted: 470,
+      recentCommits: Array.from({ length: 5 }, (_, index) => ({ hash: 'abcdef1', subject: `commit ${index} ${'m'.repeat(100)}` })),
+    },
+    project: {
+      types: ['Node.js'],
+      manifests: Array.from({ length: 12 }, (_, index) => ({ path: `manifest-${index}.json`, kind: 'npm', name: 'x'.repeat(80) })),
+      scripts: Array.from({ length: 40 }, (_, index) => ({ manifest: 'package.json', name: `script-${index}`, command: 'x'.repeat(220) })),
+      makeTargets: [{ manifest: 'Makefile', name: 'test' }],
+      lockfiles: ['pnpm-lock.yaml'],
+      instructions: ['AGENTS.md'],
+    },
+    files: Array.from({ length: 300 }, (_, index) => `packages/pkg-${index}/src/a-reasonably-long-file-name-${index}.test.ts`),
+    filesTruncated: true,
+    filesTruncatedBy: ['maxFiles'],
+    maxFiles: 300,
+    fileMapOmitted: false,
+    notes: Array.from({ length: 24 }, (_, index) => ({
+      id: `n${index + 1}`,
+      text: 'n'.repeat(600),
+      source: 's'.repeat(240),
+      savedAt: '2026-12-19T08:00:00.000Z',
+    })),
+  }
+  const text = renderBrief(large)
+  assert.ok(text.length <= MAX_BRIEF_CHARS, `rendered ${text.length} chars`)
+  assert.match(text, /^Workspace: C:\/work\/example/m)
+  assert.match(text, /Notes \(24; .*previews only, use recall <id> for full text\):/)
+  assert.match(text, /\[n1\] n{139}… — source: s{99}…/)
+  assert.match(text, /omitted for brevity|more .* (?:files|scripts|entries)|not previewed/)
+
+  const tighter = renderBrief(large, { maxChars: 3000 })
+  assert.ok(tighter.length <= 3000, `rendered ${tighter.length} chars`)
+  assert.match(tighter, /Workspace: C:\/work\/example/)
+  assert.match(tighter, /Notes \(24;/)
+  assert.match(tighter, /omitted for brevity|not previewed|more /)
 })

@@ -20,7 +20,7 @@ export const inject = ['tools', 'workingDirectory']
 
 const NOTE_UNIT = 'fast_context_notes'
 const NOTE_TABLE = 'workspaces'
-const ACTIONS = ['brief', 'remember', 'forget']
+const ACTIONS = ['brief', 'remember', 'forget', 'recall']
 
 function invalidArguments(message) {
   const error = new Error(`invalid arguments: ${message}`)
@@ -43,7 +43,7 @@ function validateArguments(raw) {
   }
   const action = args.action ?? 'brief'
   if (!ACTIONS.includes(action)) {
-    throw invalidArguments('action must be "brief", "remember", or "forget"')
+    throw invalidArguments('action must be "brief", "remember", "forget", or "recall"')
   }
   const allowed = action === 'brief'
     ? new Set(['action', 'maxFiles'])
@@ -68,7 +68,7 @@ function validateArguments(raw) {
     return { action, text: args.text, source: args.source }
   }
   if (typeof args.id !== 'string' || !args.id.trim()) {
-    throw invalidArguments('id is required for action "forget"')
+    throw invalidArguments(`id is required for action "${action}"`)
   }
   return { action, id: args.id.trim() }
 }
@@ -96,9 +96,8 @@ function createNoteStore(ctx) {
     if (!storage) return null
     const names = storage.backend.names()
     if (!Array.isArray(names) || names.length === 0) return null
-    const backendName = names.includes('json')
-      ? 'json'
-      : names.find(candidate => storage.backend.get(candidate)?.kv)
+    const candidates = names.includes('json') ? ['json', ...names.filter(name => name !== 'json')] : names
+    const backendName = candidates.find(candidate => storage.backend.get(candidate)?.kv)
     if (!backendName) return null
     const backend = storage.backend.get(backendName)
     if (!backend?.kv) return null
@@ -129,10 +128,17 @@ function createNoteStore(ctx) {
   function ensureOpen() {
     if (disposed) return Promise.reject(new Error('Quick Context is unloading'))
     if (!opening) {
-      opening = openUnit().catch(error => {
-        opening = undefined
-        throw error
-      })
+      opening = openUnit()
+        .then(opened => {
+          // Do not cache a missing optional storage service forever: it may be
+          // registered after the first brief and retried on the next call.
+          if (!opened) opening = undefined
+          return opened
+        })
+        .catch(error => {
+          opening = undefined
+          throw error
+        })
     }
     return opening
   }
@@ -216,9 +222,9 @@ const OUTPUT_SCHEMA = {
   additionalProperties: false,
   required: ['action'],
   properties: {
-    action: { type: 'string', enum: ['brief', 'remember', 'forget'] },
+    action: { type: 'string', enum: ACTIONS },
     brief: { type: 'object', additionalProperties: true, description: 'Structured workspace brief for the brief action.' },
-    note: { type: 'object', additionalProperties: true, description: 'The saved note for the remember action.' },
+    note: { type: 'object', additionalProperties: true, description: 'The saved note for remember, or the full note for recall.' },
     deduplicated: { type: 'boolean' },
     evicted: { type: 'object', additionalProperties: true, description: 'The oldest note removed when the per-directory limit was reached.' },
     remaining: { type: 'integer' },
@@ -229,11 +235,10 @@ const OUTPUT_SCHEMA = {
 const TOOL = {
   name: 'fast_context',
   description: [
-    'Get a compact brief of the current workspace in one call, or keep a small persistent notebook of hints for it.',
-    '`brief` returns Git state, project manifests and scripts, a shallow file map, and saved notes without modifying workspace files.',
-    '`remember` saves a concise, non-sensitive fact, command, or gotcha for later sessions; `forget` removes one note by id.',
-    'Use `brief` at the start of local work instead of separate directory, manifest, and git-status probes.',
-    'Saved notes are agent-recorded hints, not verified live state: they may be stale, so verify them against the workspace before relying on them.',
+    'Read-only workspace brief plus a small persistent notebook for this directory.',
+    'Use `brief` at the start of local work instead of separate directory, manifest, and git-status probes; it returns Git state, manifests/scripts, a shallow file map, and compact previews of saved notes.',
+    'Use `recall` with an id to read a full note, `remember` to save a concise non-sensitive fact, command, or gotcha, and `forget` to remove a note by id.',
+    'Notes are agent-recorded hints, not verified live state and may be stale; verify them against the workspace before relying on them. Never save secrets.',
   ].join(' '),
   parameters: {
     type: 'object',
@@ -266,7 +271,7 @@ const TOOL = {
       id: {
         type: 'string',
         pattern: '^n[0-9]+$',
-        description: 'For forget: id of the note to remove, for example "n3".',
+        description: 'For forget or recall: note id, for example "n3".',
       },
     },
   },
@@ -285,6 +290,12 @@ const TOOL = {
         if (value.evicted) lines.push(`Note limit ${MAX_NOTES} reached; evicted oldest note ${value.evicted.id}.`)
         return [{ type: 'text', text: lines.join('\n') }]
       }
+      if (value.action === 'recall') {
+        const lines = [`[${value.note.id}] ${value.note.text}`]
+        if (value.note.source) lines.push(`Source: ${value.note.source}`)
+        if (value.note.savedAt) lines.push(`Saved: ${value.note.savedAt}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      }
       return [{
         type: 'text',
         text: `Forgot note ${value.removed.id} (${value.remaining} saved for this directory): ${value.removed.text}`,
@@ -292,10 +303,12 @@ const TOOL = {
     },
   },
   isConcurrencySafe(args) {
-    return actionForDisplay(args) === 'brief'
+    const action = actionForDisplay(args)
+    return action === 'brief' || action === 'recall'
   },
   presentCall(args) {
     const action = actionForDisplay(args)
+    if (action === 'recall') return { card: 'generic', title: 'Recall workspace note', kind: 'read' }
     if (action === 'remember') return { card: 'generic', title: 'Remember workspace note', kind: 'other' }
     if (action === 'forget') return { card: 'generic', title: 'Forget workspace note', kind: 'other' }
     return { card: 'generic', title: 'Brief workspace', kind: 'read' }
@@ -312,12 +325,21 @@ function createTool(ctx, notes) {
         : ctx.workingDirectory.defaultDirectory
       if (args.action === 'brief') {
         const [scanned, noteState] = await Promise.all([
-          scanWorkspace(cwd, { maxFiles: args.maxFiles }),
+          scanWorkspace(cwd, { maxFiles: args.maxFiles, signal: exec.signal }),
           notes.read(cwd),
         ])
         const brief = { ...scanned, notes: noteState.record.notes }
         if (!noteState.available) brief.notesUnavailableReason = noteState.reason
         return { action: 'brief', brief }
+      }
+      if (args.action === 'recall') {
+        const noteState = await notes.read(cwd)
+        if (!noteState.available) {
+          throw new Error(`Quick Context note storage is unavailable: ${noteState.reason}`)
+        }
+        const note = noteState.record.notes.find(item => item.id === args.id)
+        if (!note) throw new Error(`note "${args.id}" was not found for this workspace`)
+        return { action: 'recall', note }
       }
       if (args.action === 'remember') {
         const outcome = await notes.remember(cwd, { text: args.text, source: args.source })
